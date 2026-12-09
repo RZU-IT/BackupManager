@@ -75,7 +75,23 @@ class BackupTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "MEGA"):
             self.backup()
         self.assertTrue((self.source / "fichier.txt").exists())
-        self.assertFalse(list((self.usb / "RZU_BACKUPS").glob("20*")))
+        self.assertFalse(list(self.usb.iterdir()))
+
+    def test_inaccessible_source_names_blocked_path_before_usb_write(self):
+        blocked = self.source / ".ansible-tmp"
+        error = PermissionError(13, "Accès refusé", str(blocked))
+        with patch.object(core, "source_plan", side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, r"Lecture de la source impossible.*\.ansible-tmp.*Accès refusé"):
+                self.backup()
+        self.assertFalse(list(self.usb.iterdir()))
+        self.assertFalse((self.local / "jobs").exists())
+
+    def test_low_space_explains_requirement_before_usb_write(self):
+        self.drive["free"] = 0
+        with self.assertRaisesRegex(RuntimeError, r"Espace insuffisant.*[0-9.]+ Mio.*0\.0 Mio libres"):
+            self.backup()
+        self.assertFalse(list(self.usb.iterdir()))
+        self.assertFalse((self.local / "jobs").exists())
 
     def test_mega_unknown_is_not_green(self):
         for code in (1, 2, 3, 4, 8, 9, 10, 42):
@@ -225,6 +241,7 @@ class BackupTests(unittest.TestCase):
         self.drive["filesystem"] = "exFAT"
         with self.assertRaisesRegex(RuntimeError, "flux NTFS"):
             self.backup()
+        self.assertFalse(list(self.usb.iterdir()))
 
     def test_fat32_large_file_preflight(self):
         plan = core.source_plan(self.source)
@@ -232,6 +249,7 @@ class BackupTests(unittest.TestCase):
         self.drive["filesystem"] = "FAT32"
         with patch.object(core, "source_plan", return_value=plan), self.assertRaisesRegex(RuntimeError, "FAT32"):
             self.backup()
+        self.assertFalse(list(self.usb.iterdir()))
 
     def test_metadata_names_do_not_hide_user_files(self):
         (self.source / "vide" / "manifest.json").write_text("Aussi à copier")

@@ -211,13 +211,36 @@ class Engine:
                 if actual[name] != data["size"] or self.digest(str(path) + name) != data["sha256"]:
                     raise RuntimeError("Contenu altéré ou incomplet : " + path.name)
 
-    def root(self, drive, name):
+    def selected_drive(self, drive):
+        current = self.usb_guard(drive["root"])
+        if current["identity"] != drive["identity"]:
+            raise RuntimeError("La clé sélectionnée n’est plus la même.")
+        return current
+
+    def check_backup_space(self, plan, completed):
+        files = plan["files"]
+        sizes = [size for entry in files for size in entry["streams"].values()]
+        if self.output_fs == "FAT32" and any(size >= 0xFFFFFFFF for size in sizes):
+            raise RuntimeError("Un fichier dépasse la limite de 4 Go de FAT32. Utilisez une clé exFAT ou NTFS.")
+        if self.output_fs != "NTFS" and any(len(entry["streams"]) > 1 for entry in files):
+            raise RuntimeError("Cette source contient des flux NTFS. Une clé NTFS est nécessaire pour les conserver.")
+        needed = sum(size for entry in files if entry["path"] not in completed for size in entry["streams"].values())
+        required = needed + 4 * 1024 * 1024
+        free = self.selected_drive(self.drive)["free"]
+        if free < required:
+            mib = 1024 * 1024
+            raise RuntimeError(f"Espace insuffisant. Il faut au moins {required / mib:.1f} Mio, "
+                               f"et la clé a {free / mib:.1f} Mio libres. Les sauvegardes existantes sont conservées.")
+        return sum(sizes)
+
+    def destination_path(self, drive, name):
         if not isinstance(name, str) or relative(name) != name or "/" in name:
             raise RuntimeError("Nom du dossier de sauvegarde invalide.")
-        self.drive = self.usb_guard(drive["root"])
-        if self.drive["identity"] != drive["identity"]:
-            raise RuntimeError("La clé sélectionnée n’est plus la même.")
-        root = child(drive["root"], name)
+        return child(drive["root"], name)
+
+    def root(self, drive, name):
+        self.drive = self.selected_drive(drive)
+        root = self.destination_path(self.drive, name)
         if not root.exists():
             root.mkdir()
         self.root_lock = win.exclusive_lock(root / ".rzu-active.lock")
@@ -322,7 +345,10 @@ class Engine:
         source = win.check_path(source)
         if source.anchor.casefold() == Path(drive["root"]).anchor.casefold() and self.usb_guard == win.usb_key:
             raise RuntimeError("La source ne peut pas être sur la clé de destination.")
-        root, owner = self.root(drive, config.get("backup_folder_name", "RZU_BACKUPS"))
+        name = config.get("backup_folder_name", "RZU_BACKUPS")
+        self.drive = self.selected_drive(drive)
+        self.output_fs = self.drive["filesystem"]
+        root = self.destination_path(self.drive, name)
         if root == source or root.is_relative_to(source) or source.is_relative_to(root):
             raise RuntimeError("Source et sauvegarde ne peuvent pas être imbriquées.")
         require = bool(config.get("require_mega_current", True))
@@ -330,6 +356,19 @@ class Engine:
         mega = self.mega_query(source)
         if require and mega["state"] != "synced":
             raise RuntimeError(mega["message"] + ". Attendez un état à jour ou choisissez explicitement une sauvegarde locale sans contrôle MEGA.")
+        if not resume_id:
+            self.emit("Vérification de la source et de la clé")
+            try:
+                plan = source_plan(source, self.checkpoint)
+            except OSError as error:
+                path = error.filename or source
+                reason = error.strerror or str(error)
+                raise RuntimeError(f"Lecture de la source impossible : {path} ({reason}). "
+                                   "La copie n’a pas commencé.") from error
+            validate_plan(plan)
+            total_bytes = self.check_backup_space(plan, ())
+        self.checkpoint(force=True)
+        root, owner = self.root(drive, name)
         if resume_id:
             snapshot_id = check_id(resume_id)
             self.journal_path = self.data_dir / "jobs" / (snapshot_id + ".json")
@@ -351,11 +390,9 @@ class Engine:
                 return final
             if source_plan(source, self.checkpoint) != job["plan"]:
                 raise RuntimeError("La source a changé depuis l’interruption. Créez un nouvel instantané ; l’incomplet est conservé.")
+            total_bytes = self.check_backup_space(job["plan"], job["completed"])
         else:
             snapshot_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "_" + uuid.uuid4().hex[:12]
-            self.emit("Analyse de la source")
-            plan = source_plan(source, self.checkpoint)
-            validate_plan(plan)
             job = dict(magic=MAGIC, id=snapshot_id, owner=owner, source=str(source), drive_identity=drive["identity"], plan=plan, completed={}, part=None)
             self.partial = root / (".incomplet-" + snapshot_id)
             self.partial.mkdir()
@@ -366,17 +403,8 @@ class Engine:
             self.completed_store = CompletedStore(self.journal_path.with_suffix(".sqlite3"))
             job["completed"] = self.completed_store
             self.save_job(job)
-        self.output_fs = drive["filesystem"]
-        sizes = [size for entry in job["plan"]["files"] for size in entry["streams"].values()]
-        if self.output_fs == "FAT32" and any(size >= 0xFFFFFFFF for size in sizes):
-            raise RuntimeError("Un fichier dépasse la limite de 4 Go de FAT32. Utilisez une clé exFAT ou NTFS.")
-        if self.output_fs != "NTFS" and any(len(entry["streams"]) > 1 for entry in job["plan"]["files"]):
-            raise RuntimeError("Cette source contient des flux NTFS. Une clé NTFS est nécessaire pour les conserver.")
-        needed = sum(size for entry in job["plan"]["files"] if entry["path"] not in job["completed"] for size in entry["streams"].values())
-        if self.usb_guard(drive["root"])["free"] < needed + 4 * 1024 * 1024:
-            raise RuntimeError("Espace insuffisant ; aucune ancienne sauvegarde n’est supprimée.")
-        self.total = sum(sizes) * 4
-        atomic_json(self.partial / "meta" / "backup.json", dict(magic=MAGIC, version=2, owner=owner, id=snapshot_id, folder=self.partial.name, source_name=source.name, created_at=datetime.now().isoformat(timespec="seconds"), state="Incomplète", file_count=len(job["plan"]["files"]), total_bytes=sum(sizes)))
+        self.total = total_bytes * 4
+        atomic_json(self.partial / "meta" / "backup.json", dict(magic=MAGIC, version=2, owner=owner, id=snapshot_id, folder=self.partial.name, source_name=source.name, created_at=datetime.now().isoformat(timespec="seconds"), state="Incomplète", file_count=len(job["plan"]["files"]), total_bytes=total_bytes))
         for directory in job["plan"]["directories"]:
             child(self.partial / "data", directory["path"]).mkdir(parents=True, exist_ok=True)
         for entry in job["plan"]["files"]:

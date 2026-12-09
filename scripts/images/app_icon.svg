@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Backfold">
+<rect x="4" y="4" width="120" height="120" rx="24" fill="#111e23"/>
+<g fill="none" stroke="#64d6b7" stroke-linejoin="round" stroke-linecap="round">
+<rect x="31" y="31" width="66" height="20" rx="5" stroke-width="3"/>
+<rect x="31" y="57" width="66" height="20" rx="5" stroke-width="3"/>
+<rect x="31" y="83" width="66" height="14" rx="4" stroke-width="3"/>
+<polyline points="43,41 58,41" stroke-width="4"/>
+<polyline points="43,67 58,67" stroke-width="4"/>
+</g></svg>
