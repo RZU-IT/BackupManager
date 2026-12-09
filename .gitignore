@@ -1,0 +1,14 @@
+*.exe
+*.zip
+*.res
+*.pyc
+__pycache__/
+build/
+dist/
+Validation/
+extracted_test/
+*.cleaned.*
+*.db
+*.sqlite*
+*.log
+.env*
